@@ -15,3 +15,8 @@ cross.cnf
 *.p12
 *.pfx
 *.zip
+
+!/release/ca.crt
+!/release/official-root.crt
+!/release/ministry-intermediate.crt
+!/release/domains.txt

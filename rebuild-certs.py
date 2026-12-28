@@ -29,14 +29,16 @@ def openssl(*args, binary=False):
     return result.stdout
 
 
-def normalize_domains(lines):
-    domains = []
+def normalize_domains(lines, *, allow_wildcards=False):
+    domains = {}
     for line in lines:
         value = line.split("#", 1)[0].strip().lower().rstrip(".")
         if not value:
             continue
+        wildcard = allow_wildcards and value.startswith("*.")
+        hostname = value[2:] if wildcard else value
         try:
-            domain = value.encode("idna").decode("ascii")
+            domain = hostname.encode("idna").decode("ascii")
         except UnicodeError:
             raise ValueError(f"Некорректный домен: {value}") from None
         labels = domain.split(".")
@@ -45,24 +47,27 @@ def normalize_domains(lines):
                 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                        for label in labels)):
             raise ValueError(f"Некорректный домен: {value}. Укажите имя без https://, пути и *.")
-        if domain not in domains:
-            domains.append(domain)
+        domains["*." + domain if wildcard else domain] = None
     if not domains:
         raise ValueError("Список доменов пуст; сертификат без ограничений не выпускается.")
-    return domains
+    return list(domains)
 
 
 def constraints(domains):
-    return (
+    config = (
         "basicConstraints = critical, CA:TRUE, pathlen:1\n"
         "subjectKeyIdentifier = hash\n"
         "authorityKeyIdentifier = keyid:always,issuer\n"
         "keyUsage = critical, keyCertSign, cRLSign\n"
         "extendedKeyUsage = serverAuth\n"
-        "nameConstraints = critical, "
-        + ", ".join("permitted;DNS:" + d for d in domains)
-        + ", excluded;IP:0.0.0.0/0.0.0.0, "
-        "excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0\n"
+        "nameConstraints = critical, @allowed_names\n\n"
+        "[allowed_names]\n"
+        "excluded;IP.1 = 0.0.0.0/0.0.0.0\n"
+        "excluded;IP.2 = 0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0\n"
+    )
+    return config + "".join(
+        f"permitted;DNS.{index} = {domain.removeprefix('*')}\n"
+        for index, domain in enumerate(domains, start=1)
     )
 
 
@@ -85,12 +90,15 @@ def publish(source, destination, mode=0o644):
     os.replace(source, destination)
 
 
-def rebuild(base, additions, source_override=None):
+def rebuild(base, additions, source_override=None, *, allow_wildcards=False):
     domains_file = base / "domains.txt"
     lines = domains_file.read_text().splitlines() if domains_file.exists() else ["rzd.ru"]
-    domains = normalize_domains(lines + additions)
+    domains = normalize_domains(lines + additions, allow_wildcards=allow_wildcards)
     previous_config = base / "cross.cnf"
-    previous_domains = set(re.findall(r"permitted;DNS:([^,\s]+)", previous_config.read_text())) if previous_config.exists() else set()
+    previous_domains = set()
+    if previous_config.exists():
+        previous_names = re.findall(r"permitted;DNS(?::|\.\d+\s*=\s*)([^,\s]+)", previous_config.read_text())
+        previous_domains = {"*" + name if name.startswith(".") else name for name in previous_names}
     removed_domains = previous_domains - set(domains)
     private = base / "private"
     key = private / "ca.key"
@@ -189,6 +197,8 @@ def main():
                         help="рабочая папка (по умолчанию state/ рядом со скриптом)")
     parser.add_argument("--source-root", type=Path,
                         help="локальный официальный корень; отпечаток всё равно проверяется")
+    parser.add_argument("--allow-wildcards", action="store_true",
+                        help="разрешить *.домен в списке для сборки из CT")
     args = parser.parse_args()
     os.umask(0o077)
     base = args.output_dir.resolve()
@@ -196,7 +206,7 @@ def main():
     try:
         with (base / ".rebuild.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            rebuild(base, args.add, args.source_root)
+            rebuild(base, args.add, args.source_root, allow_wildcards=args.allow_wildcards)
     except (OSError, ValueError, RuntimeError) as error:
         print("Ошибка: " + str(error), file=sys.stderr)
         return 1

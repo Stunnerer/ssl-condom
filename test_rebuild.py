@@ -44,9 +44,9 @@ class RebuildTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def build(self, additions=()):
+    def build(self, additions=(), *, allow_wildcards=False):
         with contextlib.redirect_stdout(io.StringIO()):
-            rebuild.rebuild(self.base, list(additions), self.upstream)
+            rebuild.rebuild(self.base, list(additions), self.upstream, allow_wildcards=allow_wildcards)
 
     def test_root_and_key_stay_identical_when_domains_change(self):
         self.build()
@@ -88,13 +88,14 @@ class RebuildTests(unittest.TestCase):
         self.assertFalse((self.base / "private").exists())
 
     def test_domain_constraints_accept_allowed_and_reject_outside_and_ip(self):
-        self.build()
+        self.build(["*.wildcard.test"], allow_wildcards=True)
         leaf_key = self.base / "leaf.key"
         csr = self.base / "leaf.csr"
         rebuild.openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
                         "-out", leaf_key)
         rebuild.openssl("req", "-new", "-key", leaf_key, "-subj", "/CN=Test Server", "-out", csr)
         for san, allowed in [("DNS:rzd.ru", True), ("DNS:ticket.rzd.ru", True),
+                             ("DNS:sub.wildcard.test", True), ("DNS:wildcard.test", False),
                              ("DNS:sberbank.ru", False), ("DNS:rzd.ru.evil.test", False),
                              ("IP:127.0.0.1", False), ("IP:::1", False)]:
             with self.subTest(san=san):

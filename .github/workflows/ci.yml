@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '15 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -28,12 +30,40 @@ jobs:
       - run: openssl version
       - run: python -B -m unittest -v
 
-  release:
-    name: Publish rolling release
+  collect:
+    name: Collect domains from CT logs
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ct-cache
+          key: ct-${{ hashFiles('collect-ct-domains.py', 'rebuild-certs.py', 'release/official-root.crt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ct-${{ hashFiles('collect-ct-domains.py', 'rebuild-certs.py', 'release/official-root.crt') }}-
+      - name: Read current DNS names
+        run: |
+          python -m pip install --only-binary=:all: cryptography==50.0.0
+          python -B collect-ct-domains.py --cache "$RUNNER_TEMP/ct-cache/state.json" --output "$RUNNER_TEMP/domains.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: domains
+          path: ${{ runner.temp }}/domains.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish certificates
+    needs: collect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     concurrency:
@@ -41,32 +71,84 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Package and publish
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: domains
+          path: ${{ runner.temp }}/domains
+      - name: Check whether the release needs updating
+        id: preflight
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           main_sha=$(git ls-remote --refs origin refs/heads/main | cut -f1)
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
-            echo 'Skipping release because main has moved.'
+            echo 'Пропуск выпуска: main уже обновилась.'
             exit 0
           fi
 
+          tag_sha=$(git ls-remote --refs origin refs/tags/rolling | cut -f1)
+          if [[ "$tag_sha" == "$GITHUB_SHA" ]] && cmp -s "$RUNNER_TEMP/domains/domains.txt" release/domains.txt; then
+            previous=$(gh release view rolling --json body --jq .body || true)
+            if [[ "$previous" == *"\`$GITHUB_SHA\`"* ]] &&
+              gh release download rolling --pattern ssl-condom.zip --output "$RUNNER_TEMP/previous.zip" &&
+              unzip -p "$RUNNER_TEMP/previous.zip" cross.crt | openssl x509 -noout -checkend 2592000; then
+              echo 'Список доменов совпадает с релизом, сертификат ещё действует больше 30 дней.'
+              exit 0
+            fi
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+
+      - name: Build certificate archive
+        if: steps.preflight.outputs.publish == 'true'
+        shell: bash
+        env:
+          RELEASE_CA_KEY: ${{ secrets.RELEASE_CA_KEY }}
+        run: |
+          if [[ -z "$RELEASE_CA_KEY" ]]; then
+            echo '::error::В репозитории отсутствует секрет RELEASE_CA_KEY.'
+            exit 1
+          fi
+          umask 077
+          state=$(mktemp -d "$RUNNER_TEMP/certificates.XXXXXXXX")
+          trap 'rm -rf -- "$state"' EXIT
+          mkdir "$state/private"
+          printf '%s\n' "$RELEASE_CA_KEY" > "$state/private/ca.key"
+          unset RELEASE_CA_KEY
+          cp release/ca.crt "$state/private/ca.crt"
+          cp "$RUNNER_TEMP/domains/domains.txt" "$state/domains.txt"
+          python3 -B rebuild-certs.py --allow-wildcards --output-dir "$state" \
+            --source-root release/official-root.crt > "$state/build.log"
+          cmp "$state/domains.txt" "$RUNNER_TEMP/domains/domains.txt"
+          (cd "$state" && zip -q "$RUNNER_TEMP/ssl-condom.zip" ca.crt cross.crt ca-bundle.pem domains.txt)
+
+      - name: Update the domain list and rolling release
+        if: steps.preflight.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$RUNNER_TEMP/domains/domains.txt" release/domains.txt
+          git add -- release/domains.txt
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'Update domains from Certificate Transparency'
+          fi
+          release_sha=$(git rev-parse HEAD)
           asset="$RUNNER_TEMP/ssl-condom.zip"
-          git archive --format=zip --prefix=ssl-condom/ --output="$asset" \
-            "$GITHUB_SHA" -- README.md rebuild-certs.py
           digest=$(sha256sum "$asset" | cut -d ' ' -f1)
-          printf -v notes 'Проверенная сборка из коммита `%s`.\n\nSHA-256 `ssl-condom.zip`: `%s`\n' \
-            "$GITHUB_SHA" "$digest"
+          count=$(wc -l < release/domains.txt)
+          printf -v notes 'Сертификаты и список из %s доменов для коммита `%s`.\n\nSHA-256 `ssl-condom.zip`: `%s`\n' \
+            "$count" "$release_sha" "$digest"
 
           tag=rolling
           ref="refs/tags/$tag"
           release_state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
             --jq '.[] | select(.tag_name == "rolling") | .draft')
           tag_sha=$(git ls-remote --refs origin "$ref" | cut -f1)
-          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-            git push --force-with-lease="$ref:$tag_sha" origin "$GITHUB_SHA:$ref"
-          fi
+          git push --atomic --force-with-lease="$ref:$tag_sha" origin \
+            "$release_sha:refs/heads/main" "$release_sha:$ref"
 
           if [[ -z "$release_state" ]]; then
             gh release create "$tag" "$asset" --verify-tag --latest \
