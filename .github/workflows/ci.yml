@@ -89,17 +89,18 @@ jobs:
 
           tag_sha=$(git ls-remote --refs origin refs/tags/rolling | cut -f1)
           if [[ "$tag_sha" == "$GITHUB_SHA" ]] && cmp -s "$RUNNER_TEMP/domains/domains.txt" release/domains.txt; then
-            previous=$(gh release view rolling --json body --jq .body || true)
+            previous=$(gh release view rolling --json body,assets \
+              --jq 'select((["ca.crt", "cross.crt", "ca-bundle.pem", "domains.txt"] - [.assets[].name]) | length == 0) | .body' || true)
             if [[ "$previous" == *"\`$GITHUB_SHA\`"* ]] &&
-              gh release download rolling --pattern ssl-condom.zip --output "$RUNNER_TEMP/previous.zip" &&
-              unzip -p "$RUNNER_TEMP/previous.zip" cross.crt | openssl x509 -noout -checkend 2592000; then
+              gh release download rolling --pattern cross.crt --output "$RUNNER_TEMP/previous.crt" &&
+              openssl x509 -in "$RUNNER_TEMP/previous.crt" -noout -checkend 2592000; then
               echo 'Список доменов совпадает с релизом, сертификат ещё действует больше 30 дней.'
               exit 0
             fi
           fi
           echo 'publish=true' >> "$GITHUB_OUTPUT"
 
-      - name: Build certificate archive
+      - name: Build certificates
         if: steps.preflight.outputs.publish == 'true'
         shell: bash
         env:
@@ -120,7 +121,9 @@ jobs:
           python3 -B rebuild-certs.py --allow-wildcards --output-dir "$state" \
             --source-root release/official-root.crt > "$state/build.log"
           cmp "$state/domains.txt" "$RUNNER_TEMP/domains/domains.txt"
-          (cd "$state" && zip -q "$RUNNER_TEMP/ssl-condom.zip" ca.crt cross.crt ca-bundle.pem domains.txt)
+          install -d "$RUNNER_TEMP/cert-assets"
+          install -m 644 "$state/ca.crt" "$state/cross.crt" "$state/ca-bundle.pem" \
+            "$state/domains.txt" "$RUNNER_TEMP/cert-assets"
 
       - name: Update the domain list and rolling release
         if: steps.preflight.outputs.publish == 'true'
@@ -136,11 +139,13 @@ jobs:
               commit -m 'Update domains from Certificate Transparency'
           fi
           release_sha=$(git rev-parse HEAD)
-          asset="$RUNNER_TEMP/ssl-condom.zip"
-          digest=$(sha256sum "$asset" | cut -d ' ' -f1)
           count=$(wc -l < release/domains.txt)
-          printf -v notes 'Сертификаты и список из %s доменов для коммита `%s`.\n\nSHA-256 `ssl-condom.zip`: `%s`\n' \
-            "$count" "$release_sha" "$digest"
+          cd "$RUNNER_TEMP/cert-assets"
+          assets=(ca.crt cross.crt ca-bundle.pem domains.txt)
+          digests=$(sha256sum "${assets[@]}")
+          printf -v notes 'Сертификаты и список из %s доменов для коммита `%s`.\n\nSHA-256\n\n```text\n%s\n```\n' \
+            "$count" "$release_sha" "$digests"
+          cd "$GITHUB_WORKSPACE"
 
           tag=rolling
           ref="refs/tags/$tag"
@@ -150,10 +155,11 @@ jobs:
           git push --atomic --force-with-lease="$ref:$tag_sha" origin \
             "$release_sha:refs/heads/main" "$release_sha:$ref"
 
+          cd "$RUNNER_TEMP/cert-assets"
           if [[ -z "$release_state" ]]; then
-            gh release create "$tag" "$asset" --verify-tag --latest \
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
               --title 'ssl-condom' --notes "$notes"
           else
-            gh release upload "$tag" "$asset" --clobber
-            gh release edit "$tag" --draft=false --latest --notes "$notes"
+            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes "$notes"
           fi
