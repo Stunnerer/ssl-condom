@@ -9210,7 +9210,6 @@ cp.transneft.ru
 cp1-az3.evolution-vdi.cloud.ru
 cpa.pobedapartners.ru
 cpbx.ydns.eu
-cpc-proxy-indexer.t-technologies.ru
 cpc-proxy.t-technologies.ru
 cpex03.sberins.ru
 cpex04.sberins.ru
