@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: openssl version
+      - run: python -B -m unittest -v
+
+  release:
+    name: Publish rolling release
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: rolling-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Package and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main_sha=$(git ls-remote --refs origin refs/heads/main | cut -f1)
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping release because main has moved.'
+            exit 0
+          fi
+
+          asset="$RUNNER_TEMP/ssl-condom.zip"
+          git archive --format=zip --prefix=ssl-condom/ --output="$asset" \
+            "$GITHUB_SHA" -- README.md rebuild-certs.py
+          digest=$(sha256sum "$asset" | cut -d ' ' -f1)
+          printf -v notes 'Проверенная сборка из коммита `%s`.\n\nSHA-256 `ssl-condom.zip`: `%s`\n' \
+            "$GITHUB_SHA" "$digest"
+
+          tag=rolling
+          ref="refs/tags/$tag"
+          release_state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == "rolling") | .draft')
+          tag_sha=$(git ls-remote --refs origin "$ref" | cut -f1)
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            git push --force-with-lease="$ref:$tag_sha" origin "$GITHUB_SHA:$ref"
+          fi
+
+          if [[ -z "$release_state" ]]; then
+            gh release create "$tag" "$asset" --verify-tag --latest \
+              --title 'ssl-condom' --notes "$notes"
+          else
+            gh release upload "$tag" "$asset" --clobber
+            gh release edit "$tag" --draft=false --latest --notes "$notes"
+          fi

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+
+/state/
+private/
+backups/
+.cert-build-*/
+.rebuild.lock
+domains.txt
+cross.cnf
+*.crt
+*.cer
+*.pem
+*.key
+*.p12
+*.pfx
+*.zip
