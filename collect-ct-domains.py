@@ -26,6 +26,8 @@ SPEC.loader.exec_module(rebuild)
 LOG_LIST = "https://browser-resources.s3.yandex.net/ctlog/ctlog.json"
 LOG_OPERATORS = {"Yandex", "VK LLC", "The Ministry of Digital Development and Communications"}
 BATCH_SIZE = 256
+INVALID_CERTIFICATE = (ValueError, x509.InvalidVersion, x509.DuplicateExtension, x509.UnsupportedGeneralNameType)
+UNVERIFIED_ISSUER = INVALID_CERTIFICATE + (InvalidSignature, UnsupportedAlgorithm, x509.ExtensionNotFound)
 
 
 def get_json(url, context=None):
@@ -93,16 +95,16 @@ def verified_issuers(encoded_chain, pinned_root):
     valid_from = issuer.not_valid_before_utc
     valid_until = issuer.not_valid_after_utc
     for encoded in reversed(encoded_chain):
-        certificate = x509.load_der_x509_certificate(encoded)
-        if certificate == pinned_root and issuer == pinned_root:
-            continue
         try:
+            certificate = x509.load_der_x509_certificate(encoded)
+            if certificate == pinned_root and issuer == pinned_root:
+                continue
             ca = certificate.extensions.get_extension_for_class(x509.BasicConstraints).value
             usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
             if not ca.ca or not usage.key_cert_sign:
                 return None
             certificate.verify_directly_issued_by(issuer)
-        except (ValueError, InvalidSignature, UnsupportedAlgorithm, x509.ExtensionNotFound):
+        except UNVERIFIED_ISSUER:
             return None
         issuer = certificate
         valid_from = max(valid_from, issuer.not_valid_before_utc)
@@ -111,8 +113,12 @@ def verified_issuers(encoded_chain, pinned_root):
 
 
 def dns_names(certificate):
+    extensions = certificate.extensions
+    basic = next((extension.value for extension in extensions if isinstance(extension.value, x509.BasicConstraints)), None)
+    if basic and basic.ca:
+        return
     try:
-        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        san = extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     except x509.ExtensionNotFound:
         return
     for name in san.get_values_for_type(x509.DNSName):
@@ -141,6 +147,7 @@ def collect_log(log, previous, root, now, ministry_context):
             domains[domain] = remaining
 
     issuers = {}
+    invalid = 0
     for start in range(cursor, size, BATCH_SIZE):
         end = min(start + BATCH_SIZE, size) - 1
         while cursor <= end:
@@ -155,20 +162,24 @@ def collect_log(log, previous, root, now, ministry_context):
                 if issuers[chain] is None:
                     continue
                 issuer, chain_start, chain_end = issuers[chain]
-                certificate = x509.load_der_x509_certificate(encoded)
                 try:
+                    certificate = x509.load_der_x509_certificate(encoded)
                     certificate.verify_directly_issued_by(issuer)
-                except (ValueError, InvalidSignature, UnsupportedAlgorithm):
+                    valid_from = max(chain_start, certificate.not_valid_before_utc)
+                    valid_until = min(chain_end, certificate.not_valid_after_utc)
+                    if valid_until <= max(now, valid_from):
+                        continue
+                    names = list(dns_names(certificate))
+                except INVALID_CERTIFICATE:
+                    invalid += 1
                     continue
-                valid_from = max(chain_start, certificate.not_valid_before_utc)
-                valid_until = min(chain_end, certificate.not_valid_after_utc)
-                if valid_until <= max(now, valid_from):
+                except (InvalidSignature, UnsupportedAlgorithm):
                     continue
-                for domain in dns_names(certificate):
+                for domain in names:
                     domains.setdefault(domain, set()).add((valid_from.timestamp(), valid_until.timestamp()))
             cursor += len(entries)
 
-    print(f"{log['description']}: {size} записей, {len(domains)} DNS-имён", flush=True)
+    print(f"{log['description']}: {size} записей, {len(domains)} DNS-имён, {invalid} некорректных сертификатов", flush=True)
     return {"cursor": size, "domains": {domain: sorted(periods) for domain, periods in domains.items()}}
 
 
@@ -207,7 +218,7 @@ def main():
     if not active:
         raise RuntimeError("CT-журналы не вернули действующих DNS-имён")
     extra = (REPO / "release/extra-domains.txt").read_text().splitlines()
-    domains = sorted(rebuild.normalize_domains(sorted(active) + extra, allow_wildcards=True))
+    domains = sorted(rebuild.normalize_domains(list(active) + extra, allow_wildcards=True))
     args.output.write_text("\n".join(domains) + "\n")
     args.cache.parent.mkdir(parents=True, exist_ok=True)
     staged_cache = args.cache.with_suffix(".tmp")
